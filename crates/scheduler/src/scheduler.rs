@@ -1,0 +1,339 @@
+mod clock;
+mod executor;
+#[cfg(test)]
+mod tests;
+
+pub use clock::*;
+pub use executor::*;
+
+use async_task::Runnable;
+use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use futures::{FutureExt as _, channel::oneshot};
+use parking::{Parker, Unparker};
+use parking_lot::Mutex;
+use rand::prelude::*;
+use rand_chacha::ChaCha8Rng;
+use std::{
+    collections::VecDeque,
+    future::Future,
+    panic::{self, AssertUnwindSafe},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    thread,
+    time::Duration,
+};
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct SessionId(u16);
+
+#[derive(Clone)]
+pub struct SchedulerConfig {
+    pub seed: u64,
+    pub randomize_order: bool,
+    pub allow_parking: bool,
+}
+
+impl SchedulerConfig {
+    pub fn with_seed(seed: u64) -> Self {
+        Self {
+            seed,
+            ..Default::default()
+        }
+    }
+}
+
+impl Default for SchedulerConfig {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            randomize_order: true,
+            allow_parking: false,
+        }
+    }
+}
+
+struct ScheduledRunnable {
+    session_id: Option<SessionId>,
+    runnable: Runnable,
+}
+
+impl ScheduledRunnable {
+    fn run(self) {
+        self.runnable.run();
+    }
+}
+
+struct ScheduledTimer {
+    expiration: DateTime<Utc>,
+    _notify: oneshot::Sender<()>,
+}
+
+pub struct Timer {
+    rx: oneshot::Receiver<()>,
+}
+
+impl Future for Timer {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
+        match self.rx.poll_unpin(cx) {
+            Poll::Ready(_) => Poll::Ready(()),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+struct SchedulerState {
+    runnables: VecDeque<ScheduledRunnable>,
+    timers: Vec<ScheduledTimer>,
+    rng: ChaCha8Rng,
+    randomize_order: bool,
+    allow_parking: bool,
+    next_session_id: SessionId,
+}
+
+pub trait Scheduler: Send + Sync {
+    fn block(&self, runnable: Runnable);
+    fn schedule_foreground(&self, session_id: SessionId, runnable: Runnable);
+    fn schedule_background(&self, runnable: Runnable);
+
+    fn is_main_thread(&self) -> bool;
+    fn timer(&self, timeout: Duration) -> Timer;
+    fn park(&self, timeout: Option<Duration>) -> bool;
+    fn unparker(&self) -> Unparker;
+}
+
+pub struct TestScheduler {
+    clock: Arc<TestClock>,
+    state: Mutex<SchedulerState>,
+    pub thread_id: thread::ThreadId,
+    pub config: SchedulerConfig,
+    parker: Arc<Mutex<Parker>>,
+    unparker: Unparker,
+}
+
+impl TestScheduler {
+    /// Run a test once with default configuration (seed 0)
+    pub fn once<R>(f: impl AsyncFnOnce(Arc<TestScheduler>) -> R) -> R {
+        Self::with_seed(0, f)
+    }
+
+    /// Run a test multiple times with sequential seeds (0, 1, 2, ...)
+    pub fn many<R>(iterations: usize, mut f: impl AsyncFnMut(Arc<TestScheduler>) -> R) -> Vec<R> {
+        (0..iterations as u64)
+            .map(|seed| {
+                let mut unwind_safe_f = AssertUnwindSafe(&mut f);
+                match panic::catch_unwind(move || Self::with_seed(seed, &mut *unwind_safe_f)) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        eprintln!("Failing Seed: {seed}");
+                        panic::resume_unwind(error);
+                    }
+                }
+            })
+            .collect()
+    }
+
+    /// Run a test once with a specific seed
+    pub fn with_seed<R>(seed: u64, f: impl AsyncFnOnce(Arc<TestScheduler>) -> R) -> R {
+        let scheduler = Arc::new(TestScheduler::new(
+            Arc::new(TestClock::new(Utc::now())),
+            SchedulerConfig::with_seed(seed),
+        ));
+        let background = BackgroundExecutor::new(scheduler.clone());
+        let future = f(scheduler.clone());
+        background.block(future)
+    }
+
+    pub fn new(clock: Arc<TestClock>, config: SchedulerConfig) -> Self {
+        let (parker, unparker) = parking::pair();
+        Self {
+            state: Mutex::new(SchedulerState {
+                runnables: VecDeque::new(),
+                timers: Vec::new(),
+                rng: ChaCha8Rng::seed_from_u64(config.seed),
+                randomize_order: config.randomize_order,
+                allow_parking: config.allow_parking,
+                next_session_id: SessionId(0),
+            }),
+            thread_id: thread::current().id(),
+            clock,
+            config,
+            parker: Arc::new(Mutex::new(parker)),
+            unparker,
+        }
+    }
+
+    /// Create a foreground executor for this scheduler
+    pub fn foreground(self: &Arc<Self>) -> ForegroundExecutor {
+        let session_id = {
+            let mut state = self.state.lock();
+            state.next_session_id.0 += 1;
+            state.next_session_id
+        };
+        ForegroundExecutor::new(session_id, self.clone())
+    }
+
+    /// Create a background executor for this scheduler
+    pub fn background(self: &Arc<Self>) -> BackgroundExecutor {
+        BackgroundExecutor::new(self.clone())
+    }
+
+    pub fn run(&self) {
+        while self.step() {
+            // Continue stepping until no work remains
+        }
+    }
+
+    fn step(&self) -> bool {
+        let mut elapsed_timers = Vec::new();
+        {
+            let mut state = self.state.lock();
+            while let Some(timer) = state.timers.first() {
+                if timer.expiration <= self.clock.now() {
+                    elapsed_timers.push(state.timers.remove(0));
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if !elapsed_timers.is_empty() {
+            return true;
+        }
+
+        let runnable = self.state.lock().runnables.pop_front();
+        if let Some(runnable) = runnable {
+            runnable.run();
+            return true;
+        }
+
+        if self.advance_clock() {
+            return true;
+        }
+
+        false
+    }
+
+    fn advance_clock(&self) -> bool {
+        let state = &mut *self.state.lock();
+        if let Some(timer) = state.timers.choose(&mut state.rng) {
+            self.clock.set_now(timer.expiration);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Scheduler for TestScheduler {
+    fn is_main_thread(&self) -> bool {
+        thread::current().id() == self.thread_id
+    }
+
+    fn schedule_foreground(&self, session_id: SessionId, runnable: Runnable) {
+        {
+            let state = &mut *self.state.lock();
+            let ix = if state.randomize_order {
+                let start_ix = state
+                    .runnables
+                    .iter()
+                    .rposition(|task| task.session_id == Some(session_id))
+                    .map_or(0, |ix| ix + 1);
+                state.rng.gen_range(start_ix..=state.runnables.len())
+            } else {
+                state.runnables.len()
+            };
+            state.runnables.insert(
+                ix,
+                ScheduledRunnable {
+                    session_id: Some(session_id),
+                    runnable,
+                },
+            );
+        }
+        self.unparker.unpark();
+    }
+
+    fn schedule_background(&self, runnable: Runnable) {
+        {
+            let state = &mut *self.state.lock();
+            let ix = if state.randomize_order {
+                state.rng.gen_range(0..=state.runnables.len())
+            } else {
+                state.runnables.len()
+            };
+            state.runnables.insert(
+                ix,
+                ScheduledRunnable {
+                    session_id: None,
+                    runnable,
+                },
+            );
+        }
+        self.unparker.unpark();
+    }
+
+    fn timer(&self, duration: Duration) -> Timer {
+        let (tx, rx) = oneshot::channel();
+        let expiration = self.clock.now() + ChronoDuration::from_std(duration).unwrap();
+        {
+            let state = &mut *self.state.lock();
+            state.timers.push(ScheduledTimer {
+                expiration,
+                _notify: tx,
+            });
+            state.timers.sort_by_key(|timer| timer.expiration);
+        }
+        self.unparker.unpark();
+        Timer { rx }
+    }
+
+    fn park(&self, timeout: Option<Duration>) -> bool {
+        {
+            let state = self.state.lock();
+            if !state.allow_parking {
+                drop(state);
+                panic!("Parking forbidden");
+            }
+        }
+
+        if let Some(duration) = timeout {
+            self.parker.lock().park_timeout(duration);
+        } else {
+            self.parker.lock().park();
+        }
+        true
+    }
+
+    fn unparker(&self) -> Unparker {
+        self.unparker.clone()
+    }
+
+    fn block(&self, runnable: Runnable) {
+        let waker = runnable.waker();
+
+        while self.state.lock().rng.gen_bool(0.5) {
+            if self.state.lock().rng.gen_bool(0.3) {
+                self.advance_clock();
+            }
+
+            self.step();
+        }
+
+        runnable.run();
+
+        while self.state.lock().rng.gen_bool(0.5) {
+            if self.state.lock().rng.gen_bool(0.3) {
+                self.advance_clock();
+            }
+
+            if !self.step() {
+                return;
+            }
+        }
+
+        waker.wake_by_ref();
+    }
+}
